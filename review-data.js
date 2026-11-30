@@ -63,18 +63,25 @@ const reviewData = (() => {
     }
   }
 
+  function parseOwners(source) {
+    const references = source.match(/[\w.+-]+@[\w.-]+|(?<![\w@])@@(?:developer|maintainer|owner)s?(?=\s|$)|(?<![\w@])@[\w.-]+(?:\/[\w.-]+)*/gi) ?? [];
+    return [...new Set(references.map(reference => reference.toLowerCase().replace(/^(@@\w+)s$/, "$1")))];
+  }
+
   function parseCodeowners(contents) {
     const sections = new Map();
     let key = "";
     let label = "Без секции";
+    let defaultOwners = [];
 
     for (const source of contents.split("\n")) {
       const line = source.trim();
       if (!line || line.startsWith("#")) continue;
-      const header = line.match(/^\^?\[([^\]]+)\](?:\[\d+\])?(?:\s|$)/);
+      const header = line.match(/^\^?\[([^\]]+)\](?:\[\d+\])?(?:\s+(.+))?$/);
       if (header) {
         label = header[1].trim();
         key = label.toLowerCase();
+        defaultOwners = parseOwners(header[2] ?? "");
         continue;
       }
 
@@ -85,24 +92,48 @@ const reviewData = (() => {
       const match = globRegex(pattern);
       if (!match) continue;
       if (!sections.has(key)) sections.set(key, { key, label, rules: new Map() });
-      sections.get(key).rules.set(pattern, { match, excluded });
+      const { rules } = sections.get(key);
+      const sourceOwners = line.slice(token.length).trim();
+      const owners = excluded ? [] : sourceOwners ? parseOwners(sourceOwners) : defaultOwners;
+      rules.delete(pattern);
+      rules.set(pattern, { match, excluded, owners });
     }
     return [...sections.values()];
   }
 
-  function matchesPath(section, path) {
-    let matched = false;
-    for (const { match, excluded } of section.rules.values()) {
-      if (!match.test(`/${path}`)) continue;
-      if (excluded) return false;
-      matched = true;
+  function matchingRule(section, path) {
+    let lastMatch;
+    for (const rule of section.rules.values()) {
+      if (!rule.match.test(path)) continue;
+      if (rule.excluded) return;
+      lastMatch = rule;
     }
-    return matched;
+    return lastMatch;
   }
 
-  function fileSections(oldPath, newPath, sections) {
-    const paths = oldPath === newPath ? [newPath] : [oldPath, newPath];
-    return sections.filter(section => paths.some(path => matchesPath(section, path))).map(section => section.key);
+  function fileOwnership(oldPath, newPath, sections) {
+    const paths = oldPath === newPath ? [`/${newPath}`] : [`/${oldPath}`, `/${newPath}`];
+    const matchedSections = new Set();
+    const owners = new Set();
+    for (const section of sections) {
+      for (const path of paths) {
+        const rule = matchingRule(section, path);
+        if (!rule) continue;
+        matchedSections.add(section.key);
+        for (const owner of rule.owners) owners.add(owner);
+      }
+    }
+    return { sections: [...matchedSections], owners: [...owners] };
+  }
+
+  function listOwners(sections) {
+    const owners = new Set();
+    for (const section of sections) {
+      for (const rule of section.rules.values()) {
+        for (const owner of rule.owners) owners.add(owner);
+      }
+    }
+    return [...owners].sort().map(owner => ({ key: owner, label: owner }));
   }
 
   async function request(path, signal, { allowMissing = false } = {}) {
@@ -169,5 +200,5 @@ const reviewData = (() => {
     })).filter(file => typeof file.oldPath === "string" && typeof file.newPath === "string");
   }
 
-  return { mergeRequestFromPath, mergeRequestPath, fileSections, loadSections, loadFiles, loadApprovals };
+  return { mergeRequestFromPath, mergeRequestPath, fileOwnership, listOwners, loadSections, loadFiles, loadApprovals };
 })();

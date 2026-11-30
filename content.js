@@ -60,6 +60,11 @@
     return JSON.stringify([oldPath, newPath]);
   }
 
+  function isTestPath(path) {
+    return path.endsWith(".feature")
+      || (path.endsWith(".json") && /(?:^|\/)(?:features?|tests?|__tests__|autotest)\//i.test(path));
+  }
+
   function classicWhitespace(url, current) {
     // The Classic Vue app can change its whitespace preference without changing the page URL.
     const entries = performance.getEntriesByType("resource");
@@ -302,11 +307,23 @@
     options.setAttribute("aria-label", "Фильтры файлов");
     const optionsStatus = element("div", "options-status");
     options.append(optionsStatus);
+    const grouping = element("select", "control filter-mode");
+    grouping.setAttribute("aria-label", "Группировка CODEOWNERS");
+    grouping.append(new Option("По владельцам", "owners"), new Option("По секциям", "sections"));
     const reset = button("option reset", "Все файлы");
-    const hideFeaturesOption = element("label", "option");
-    const hideFeatures = element("input");
-    hideFeatures.type = "checkbox";
-    hideFeaturesOption.append(hideFeatures, element("span", "", "Скрыть файлы .feature"));
+    const hideTestsOption = element("label", "option");
+    const hideTests = element("input");
+    hideTests.type = "checkbox";
+    hideTestsOption.append(hideTests, element("span", "", "Скрыть .feature и JSON из тестов"));
+    const filterHeading = element("div", "filter-columns filter-heading");
+    filterHeading.setAttribute("aria-hidden", "true");
+    const headingLabel = element("span");
+    filterHeading.append(
+      headingLabel,
+      element("span", "", "Показать"),
+      element("span", "", "Исключить"),
+    );
+    const ownerHint = element("p", "options-note", "Файл скрывается, если исключены все его владельцы.");
 
     const jump = element("select", "control jump");
     jump.setAttribute("aria-label", "Перейти к файлу");
@@ -321,9 +338,13 @@
     if (rapid) root.before(host);
     else root.prepend(host);
 
-    const storageKey = `codeowners-section:${context.project}`;
-    const hideFeaturesKey = `codeowners-hide-feature-files:${context.project}`;
-    const selected = new Set();
+    const views = {
+      owners: { list: element("div"), storageKey: `codeowners-owner:${context.project}` },
+      sections: { list: element("div"), storageKey: `codeowners-section:${context.project}` },
+    };
+    const viewKey = `codeowners-view:${context.project}`;
+    // Keep the saved setting from the original .feature filter.
+    const hideTestsKey = `codeowners-hide-feature-files:${context.project}`;
     const cardsSelector = rapid ? "diff-file[data-file-data]" : ".diff-file[data-path]";
     const pagerSelector = '[data-testid="file-by-file-navigation"]';
     const nativeSelector = `${cardsSelector}, ${pagerSelector}`;
@@ -345,8 +366,10 @@
     let controller;
     let approvalRequest;
     let filterController;
-    let appliedSections = new Set();
-    let appliedHideFeatures = false;
+    let appliedView = "owners";
+    let appliedIncluded = new Set();
+    let appliedExcluded = new Set();
+    let appliedHideTests = false;
     let filesToExpand = new Set();
     let classicFiltered = false;
     let frame;
@@ -357,7 +380,7 @@
 
     function showStatus(message, busy = false) {
       status.textContent = message;
-      optionsStatus.hidden = !busy && ready && sections.length > 0;
+      optionsStatus.hidden = !busy && ready && views[grouping.value].choices.length > 0;
       optionsStatus.textContent = optionsStatus.hidden ? "" : message;
       for (const indicator of [status, optionsStatus]) indicator.toggleAttribute("data-busy", busy);
       options.setAttribute("aria-busy", String(busy));
@@ -373,17 +396,23 @@
       const paths = { oldPath: data.old_path, newPath: data.new_path };
       return filesByPaths.get(pathsKey(paths)) ?? {
         ...paths,
-        owners: reviewData.fileSections(paths.oldPath, paths.newPath, sections),
+        ...reviewData.fileOwnership(paths.oldPath, paths.newPath, sections),
       };
     }
 
     function hasActiveFilter() {
-      return appliedSections.size > 0 || appliedHideFeatures;
+      return appliedIncluded.size > 0 || appliedExcluded.size > 0 || appliedHideTests;
     }
 
     function matches(file) {
-      if (appliedHideFeatures && (file.oldPath.endsWith(".feature") || file.newPath.endsWith(".feature"))) return false;
-      return !appliedSections.size || file.owners.some(key => appliedSections.has(key));
+      if (appliedHideTests && (isTestPath(file.oldPath) || isTestPath(file.newPath))) return false;
+      const keys = file[appliedView];
+      if (appliedView === "owners") {
+        if (keys.length && keys.every(key => appliedExcluded.has(key))) return false;
+      } else if (keys.some(key => appliedExcluded.has(key))) {
+        return false;
+      }
+      return !appliedIncluded.size || keys.some(key => appliedIncluded.has(key));
     }
 
     function setHidden(node, hidden) {
@@ -554,13 +583,18 @@
       classicFiltered = false;
     }
 
-    function updatePicker() {
-      const names = sections.filter(({ key }) => selected.has(key)).map(({ label }) => label);
-      picker.textContent = names.length === 1 ? `CODEOWNERS · ${names[0]}` : "CODEOWNERS";
-      if (names.length > 1) picker.textContent += ` · ${names.length}`;
-      if (hideFeatures.checked) names.push("Файлы .feature скрыты");
-      picker.title = names.join(", ");
-      reset.setAttribute("aria-pressed", String(!selected.size && !hideFeatures.checked));
+    function updatePicker(choices) {
+      const shown = choices.filter(({ key }) => appliedIncluded.has(key)).map(({ label }) => label);
+      const hidden = choices.filter(({ key }) => appliedExcluded.has(key)).map(({ label }) => label);
+      const activeCount = shown.length + hidden.length + Number(appliedHideTests);
+      const caption = activeCount === 1 && shown.length ? shown[0] : activeCount;
+      picker.textContent = activeCount ? `CODEOWNERS · ${caption}` : "CODEOWNERS";
+      const summary = [];
+      if (shown.length) summary.push(`Показать — ${shown.join(", ")}`);
+      if (hidden.length) summary.push(`Исключить — ${hidden.join(", ")}`);
+      if (appliedHideTests) summary.push(hideTestsOption.textContent);
+      picker.title = summary.join("\n");
+      reset.setAttribute("aria-pressed", String(!hasActiveFilter()));
     }
 
     async function renderJump(signal) {
@@ -596,8 +630,13 @@
 
     async function renderSelection(signal) {
       signal.throwIfAborted();
-      appliedSections = new Set(selected);
-      appliedHideFeatures = hideFeatures.checked;
+      appliedView = grouping.value;
+      const { choices, included, excluded } = views[appliedView];
+      const availableKeys = choices.map(({ key }) => key);
+      appliedIncluded = new Set(availableKeys.filter(key => included.has(key)));
+      appliedExcluded = new Set(availableKeys.filter(key => excluded.has(key)));
+      appliedHideTests = hideTests.checked;
+      updatePicker(choices);
       const filtering = hasActiveFilter();
       const nextFiles = filtering ? files.filter(matches) : files;
       if (visibleFiles.length !== nextFiles.length || nextFiles.some((file, index) => file !== visibleFiles[index])) {
@@ -619,6 +658,7 @@
       signal.throwIfAborted();
 
       let message = sections.length ? "" : "В целевой ветке нет правил CODEOWNERS.";
+      if (sections.length && !choices.length) message = "В CODEOWNERS не указаны владельцы.";
       if (filtering) {
         message = visibleFiles.length
           ? `Файлы · ${visibleFiles.length} из ${files.length}`
@@ -632,7 +672,6 @@
       filesToExpand.clear();
       filterController = new AbortController();
       const signal = filterController.signal;
-      updatePicker();
       jump.disabled = true;
       void renderSelection(signal).catch(error => {
         if (!signal.aborted) showStatus(error instanceof Error ? error.message : "Не удалось применить фильтр.");
@@ -644,64 +683,107 @@
       requestFilter();
     }
 
-    function setOptionApproval({ option, input, caption }, state) {
+    function labelOption({ option, show, exclude, caption }, state) {
       const label = approvalLabels[state];
-      option.dataset.approval = state;
-      option.title = label;
-      input.setAttribute("aria-label", `${caption} · ${label}`);
+      if (label) {
+        option.dataset.approval = state;
+        option.title = label;
+      }
+      const description = label ? `${caption} · ${label}` : caption;
+      show.setAttribute("aria-label", `Показать ${description}`);
+      exclude.setAttribute("aria-label", `Исключить ${description}`);
     }
 
     async function refreshApprovals() {
-      if (!ready || !approvalOptions.size) return;
+      if (!ready || grouping.value !== "sections" || !approvalOptions.size) return;
       const { signal } = controller;
       if (approvalRequest === signal) return;
       approvalRequest = signal;
-      for (const entry of approvalOptions.values()) setOptionApproval(entry, "loading");
+      for (const entry of approvalOptions.values()) labelOption(entry, "loading");
       const approvals = await reviewData.loadApprovals(context, signal).catch(() => null);
       if (approvalRequest === signal) approvalRequest = undefined;
       if (signal.aborted) return;
       for (const [key, entry] of approvalOptions) {
-        setOptionApproval(entry, approvals ? approvals.get(key) ?? "no-rule" : "unavailable");
+        labelOption(entry, approvals ? approvals.get(key) ?? "no-rule" : "unavailable");
       }
     }
 
-    async function renderOptions(preference, signal) {
-      const saved = Array.isArray(preference) ? preference : [];
-      if (typeof preference === "string" && preference.startsWith("section:")) saved.push(preference.slice("section:".length));
-      const counts = new Map();
-      for (const { owners } of files) {
-        for (const key of owners) counts.set(key, (counts.get(key) ?? 0) + 1);
+    async function renderView(mode, preference, signal) {
+      const view = views[mode];
+      const bySection = mode === "sections";
+      let savedIncluded = Array.isArray(preference) ? preference : preference?.included;
+      if (typeof preference === "string" && preference.startsWith("section:")) {
+        savedIncluded = [preference.slice("section:".length)];
       }
-      reset.textContent = `Все файлы · ${files.length}`;
-      const labelsWithFiles = document.createDocumentFragment();
-      const labelsWithoutFiles = document.createDocumentFragment();
-      approvalOptions.clear();
-      await forEachSlice(sections, ({ label, key }) => {
-        const option = element("label", "option");
-        const input = element("input");
-        input.type = "checkbox";
-        input.value = key;
-        input.checked = saved.includes(key);
-        if (input.checked) selected.add(key);
+      const included = new Set(Array.isArray(savedIncluded) ? savedIncluded : []);
+      const excluded = new Set(Array.isArray(preference?.excluded) ? preference.excluded : []);
+      for (const key of excluded) included.delete(key);
+      view.included = included;
+      view.excluded = excluded;
+      view.choices = bySection ? sections : reviewData.listOwners(sections);
+      const counts = new Map();
+      for (const file of files) {
+        for (const key of file[mode]) counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      const rowsWithFiles = document.createDocumentFragment();
+      const rowsWithoutFiles = document.createDocumentFragment();
+      await forEachSlice(view.choices, ({ label, key }) => {
+        const option = element("div", "filter-columns");
         const count = counts.get(key) ?? 0;
         const caption = `${label} · ${count}`;
-        const marker = element("span", "approval-marker");
-        marker.setAttribute("aria-hidden", "true");
-        option.append(input, marker, element("span", "", caption));
-        const entry = { option, input, caption };
-        setOptionApproval(entry, count ? "loading" : "empty");
-        if (count) {
-          approvalOptions.set(key, entry);
-          labelsWithFiles.append(option);
-        } else {
-          labelsWithoutFiles.append(option);
+        const name = element("span", "filter-name");
+        if (bySection) {
+          const marker = element("span", "approval-marker");
+          marker.setAttribute("aria-hidden", "true");
+          name.append(marker);
         }
+        name.append(element("span", "", caption));
+        option.append(name);
+        const [show, exclude] = [included, excluded].map(selection => {
+          const choice = element("label", "filter-choice");
+          const input = element("input");
+          input.type = "checkbox";
+          input.checked = selection.has(key);
+          choice.append(input);
+          option.append(choice);
+          return input;
+        });
+        option.addEventListener("change", ({ target }) => {
+          const [selection, otherSelection, otherInput] = target === show
+            ? [included, excluded, exclude]
+            : [excluded, included, show];
+          if (target.checked) {
+            selection.add(key);
+            otherSelection.delete(key);
+            otherInput.checked = false;
+          } else {
+            selection.delete(key);
+          }
+          savePreferences({ [view.storageKey]: { included: [...included], excluded: [...excluded] } });
+        });
+        const entry = { option, show, exclude, caption };
+        if (bySection) {
+          labelOption(entry, count ? "loading" : "empty");
+          if (count) approvalOptions.set(key, entry);
+        } else {
+          labelOption(entry);
+        }
+        const rows = count ? rowsWithFiles : rowsWithoutFiles;
+        rows.append(option);
       }, signal);
       signal.throwIfAborted();
-      ready = true;
-      options.replaceChildren(optionsStatus, reset, hideFeaturesOption, labelsWithFiles, labelsWithoutFiles);
+      view.list.replaceChildren(rowsWithFiles, rowsWithoutFiles);
+    }
+
+    function updateView() {
+      const mode = grouping.value;
+      views.owners.list.hidden = mode !== "owners";
+      views.sections.list.hidden = mode !== "sections";
+      headingLabel.textContent = mode === "owners" ? "Владелец" : "Секция";
+      filterHeading.hidden = !views[mode].choices.length;
+      ownerHint.hidden = mode !== "owners" || filterHeading.hidden;
+      options.scrollTop = 0;
       if (options.matches(":popover-open")) void refreshApprovals();
-      requestFilter();
     }
 
     async function load() {
@@ -712,22 +794,34 @@
       retry.hidden = true;
       showStatus("Загружаем CODEOWNERS…", true);
       try {
+        const keys = [views.owners.storageKey, views.sections.storageKey, hideTestsKey, viewKey];
         const [rules, entries, stored] = await Promise.all([
           reviewData.loadSections(context, current.signal),
           reviewData.loadFiles(endpoint, current.signal),
-          chrome.storage.local.get([storageKey, hideFeaturesKey]).catch(() => ({})),
+          chrome.storage.local.get(keys).catch(() => ({})),
         ]);
         if (current.signal.aborted) return;
         sections = rules;
         files = [];
         await forEachSlice(entries, file => {
-          files.push({ ...file, owners: reviewData.fileSections(file.oldPath, file.newPath, sections) });
+          files.push({ ...file, ...reviewData.fileOwnership(file.oldPath, file.newPath, sections) });
         }, current.signal);
         filesByHash = new Map(files.filter(file => file.hash).map(file => [file.hash, file]));
         if (rapid) filesByPaths = new Map(files.map(file => [pathsKey(file), file]));
         else filesByNewPath = new Map(files.map(file => [file.newPath, file]));
-        hideFeatures.checked = stored[hideFeaturesKey] === true;
-        await renderOptions(stored[storageKey], current.signal);
+        hideTests.checked = stored[hideTestsKey] === true;
+        grouping.value = stored[viewKey] === "sections" ? "sections" : "owners";
+        approvalOptions.clear();
+        await renderView("owners", stored[views.owners.storageKey], current.signal);
+        await renderView("sections", stored[views.sections.storageKey], current.signal);
+        current.signal.throwIfAborted();
+        reset.textContent = `Все файлы · ${files.length}`;
+        ready = true;
+        options.replaceChildren(
+          optionsStatus, grouping, reset, hideTestsOption, ownerHint, filterHeading, views.owners.list, views.sections.list,
+        );
+        updateView();
+        requestFilter();
       } catch (error) {
         if (current.signal.aborted) return;
         showStatus(error instanceof Error ? error.message : "Не удалось загрузить CODEOWNERS.");
@@ -735,16 +829,11 @@
       }
     }
 
-    options.addEventListener("change", event => {
-      const input = event.target;
-      if (input === hideFeatures) {
-        savePreferences({ [hideFeaturesKey]: hideFeatures.checked });
-        return;
-      }
-      if (input.checked) selected.add(input.value);
-      else selected.delete(input.value);
-      savePreferences({ [storageKey]: [...selected] });
+    grouping.addEventListener("change", () => {
+      updateView();
+      savePreferences({ [viewKey]: grouping.value });
     });
+    hideTests.addEventListener("change", () => savePreferences({ [hideTestsKey]: hideTests.checked }));
     options.addEventListener("toggle", event => {
       if (event.newState === "open") void refreshApprovals();
     });
@@ -753,10 +842,13 @@
       if (next && next !== picker && !options.contains(next) && options.matches(":popover-open")) options.hidePopover();
     });
     reset.addEventListener("click", () => {
-      if (!selected.size && !hideFeatures.checked) return;
-      selected.clear();
-      for (const input of options.querySelectorAll("input:checked")) input.checked = false;
-      savePreferences({ [storageKey]: [], [hideFeaturesKey]: false });
+      const { included, excluded, list, storageKey } = views[grouping.value];
+      if (!included.size && !excluded.size && !hideTests.checked) return;
+      included.clear();
+      excluded.clear();
+      hideTests.checked = false;
+      for (const input of list.querySelectorAll("input:checked")) input.checked = false;
+      savePreferences({ [storageKey]: { included: [], excluded: [] }, [hideTestsKey]: false });
     });
     async function openFile(file, browser = root) {
       const card = (file.hash && document.getElementById(file.hash))
